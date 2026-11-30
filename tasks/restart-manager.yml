@@ -1,6 +1,4 @@
 ---
-# Restart wazuh-manager. Bila restart melewati TimeoutStartSec (temuan M3), hentikan dulu, pastikan tidak ada
-# proses Wazuh yang tertinggal, lalu jalankan kembali.
 - name: Restart wazuh-manager
   block:
     - name: Restart wazuh-manager service
