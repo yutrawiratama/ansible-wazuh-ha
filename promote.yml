@@ -1,0 +1,201 @@
+---
+# Promosi manager worker menjadi master (semi-otomatis: operator memutuskan master lama memang mati).
+#
+# Pemakaian (dari control host yang masih hidup):
+#   ansible-playbook promote.yml -e new_master=ubuntu-02      # master lama mati
+#   ansible-playbook promote.yml -e new_master=ubuntu-02      # ulangi segera setelah master lama menyala
+#   ansible-playbook promote.yml -e new_master=ubuntu-01      # failback ke master semula
+#
+# Cara kerja:
+#   1. Manager yang SSH-nya tidak menjawab dianggap mati dan dilewati di semua langkah.
+#   2. Di HAProxy setiap node hidup, backend manager/dashboard milik node mati diset maint, agar node itu tidak
+#      menerima agen maupun klien ketika menyala kembali sebagai master terpisah.
+#   3. new_master diubah menjadi master (<node_type>master, <node> = IP sendiri) lalu manager di-restart.
+#   4. Manager hidup lainnya diubah menjadi worker yang menunjuk ke master baru, satu per satu.
+#   5. Backend node hidup diset ready kembali, lalu cluster dan UUID diverifikasi lewat VIP:55001. Dashboard tidak
+#      perlu diubah: frontend wazuh_master_api di HAProxy mengikuti node yang membuka port cluster 1516 (master).
+#
+# Node mati masih menyimpan <node_type>master. Ketika menyala, node itu tidak dihubungi worker sehingga tidak
+# mendapat bonus prioritas Keepalived dan tidak merebut VIP, sedangkan langkah 2 mencegah HAProxy node lain mengirim
+# trafik ke sana; jalankan ulang playbook begitu node itu menyala.
+# Status maint HAProxy hilang bila HAProxy di-restart.
+
+- name: Detect reachable managers
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Require new_master from managers group
+      ansible.builtin.assert:
+        that:
+          - new_master is defined
+          - new_master in groups['managers']
+        fail_msg: "Gunakan -e new_master=<salah satu dari {{ groups['managers'] | join(', ') }}>"
+
+    - name: Probe SSH on managers
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[item].ansible_host }}"
+        port: 22
+        timeout: 5
+      loop: "{{ groups['managers'] }}"
+      register: promote_probe
+      ignore_errors: true
+
+    - name: Group reachable managers
+      ansible.builtin.add_host:
+        name: "{{ item.item }}"
+        groups: promote_up
+      loop: "{{ promote_probe.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item is succeeded
+      changed_when: false
+
+    - name: Record unreachable managers
+      ansible.builtin.set_fact:
+        promote_down: "{{ promote_probe.results | rejectattr('failed') | map(attribute='item') | list
+                          | symmetric_difference(groups['managers']) }}"
+
+    - name: Show manager reachability
+      ansible.builtin.debug:
+        msg: "Hidup: {{ groups['promote_up'] | default([]) | join(', ') }}; mati: {{ promote_down | join(', ') or '-' }}"
+
+    - name: Require new master to be reachable
+      ansible.builtin.assert:
+        that:
+          - new_master in (groups['promote_up'] | default([]))
+        fail_msg: "{{ new_master }} tidak dapat dihubungi; pilih manager lain."
+
+- name: Isolate unreachable managers in HAProxy
+  hosts: promote_up
+  become: true
+  gather_facts: false
+  vars:
+    promote_down: "{{ hostvars['localhost'].promote_down }}"
+  tasks:
+    - name: Set backends of unreachable managers to maint
+      ansible.builtin.include_tasks: tasks/haproxy-server-state.yml
+      vars:
+        haproxy_hosts: "{{ promote_down }}"
+        haproxy_state: maint
+      when: promote_down | length > 0
+
+- name: Promote new master
+  hosts: "{{ new_master }}"
+  become: true
+  gather_facts: false
+  vars:
+    master_ip: "{{ hostvars[new_master].ansible_host }}"
+  tasks:
+    - name: Backup ossec.conf
+      ansible.builtin.copy:
+        src: /var/ossec/etc/ossec.conf
+        dest: "/var/ossec/etc/ossec.conf.bak.promote.{{ lookup('pipe', 'date +%Y%m%d%H%M%S') }}"
+        remote_src: true
+        mode: preserve
+
+    - name: Set node_type to master
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: '<node_type>(master|worker)</node_type>'
+        replace: '<node_type>master</node_type>'
+      register: promote_type
+
+    - name: Point cluster node address to itself
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: '<node>[^<]*</node>'
+        replace: '<node>{{ master_ip }}</node>'
+      register: promote_node
+
+    - name: Restart wazuh-manager on new master
+      ansible.builtin.include_tasks: tasks/restart-manager.yml
+      when: promote_type is changed or promote_node is changed
+
+    - name: Align API user passwords on new master
+      ansible.builtin.include_tasks: tasks/api-passwords.yml
+
+- name: Re-point remaining managers as workers
+  hosts: "promote_up:!{{ new_master }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  vars:
+    master_ip: "{{ hostvars[new_master].ansible_host }}"
+  tasks:
+    - name: Backup ossec.conf
+      ansible.builtin.copy:
+        src: /var/ossec/etc/ossec.conf
+        dest: "/var/ossec/etc/ossec.conf.bak.promote.{{ lookup('pipe', 'date +%Y%m%d%H%M%S') }}"
+        remote_src: true
+        mode: preserve
+
+    - name: Set node_type to worker
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: '<node_type>(master|worker)</node_type>'
+        replace: '<node_type>worker</node_type>'
+      register: demote_type
+
+    - name: Point cluster node address to new master
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: '<node>[^<]*</node>'
+        replace: '<node>{{ master_ip }}</node>'
+      register: demote_node
+
+    - name: Restart wazuh-manager on worker
+      ansible.builtin.include_tasks: tasks/restart-manager.yml
+      when: demote_type is changed or demote_node is changed
+
+- name: Re-enable reachable backends
+  hosts: promote_up
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Set backends of reachable managers to ready
+      ansible.builtin.include_tasks: tasks/haproxy-server-state.yml
+      vars:
+        haproxy_hosts: "{{ groups['promote_up'] }}"
+        haproxy_state: ready
+
+- name: Verify cluster after promotion
+  hosts: "{{ new_master }}"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait until reachable managers are listed with new master
+      ansible.builtin.command: /var/ossec/bin/cluster_control -l
+      register: promote_cluster
+      changed_when: false
+      retries: 18
+      delay: 10
+      until: >-
+        promote_cluster.rc == 0 and
+        (promote_cluster.stdout | regex_search(hostvars[new_master].manager_name ~ '\s+master')) is not none and
+        (groups['promote_up'] | map('extract', hostvars, 'manager_name')
+         | reject('in', promote_cluster.stdout) | list | length == 0)
+
+    - name: Show cluster nodes
+      ansible.builtin.debug:
+        var: promote_cluster.stdout_lines
+
+    - name: Check manager UUID through VIP master API with dashboard credentials
+      ansible.builtin.shell: |
+        set -euo pipefail
+        PW=$(grep -m1 '^ *password:' /usr/share/wazuh-dashboard/data/wazuh/config/wazuh.yml | sed -E 's/^ *password: *"?([^"]*)"?.*/\1/')
+        API=https://{{ wazuh_vip }}:{{ wazuh_master_api_port }}
+        T=$(curl -sk -u "wazuh-wui:${PW}" -X POST "${API}/security/user/authenticate?raw=true")
+        curl -sk -H "Authorization: Bearer ${T}" "${API}/manager/info" \
+          | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["affected_items"][0]["uuid"])'
+      args:
+        executable: /bin/bash
+      register: promote_uuid
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: promote_uuid.rc == 0 and promote_uuid.stdout not in ['', 'None']
+
+    - name: Show manager UUID
+      ansible.builtin.debug:
+        msg: "UUID manager di master baru: {{ promote_uuid.stdout }}"

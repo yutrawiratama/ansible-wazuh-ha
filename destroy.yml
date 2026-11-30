@@ -1,0 +1,191 @@
+---
+- name: Destroy Wazuh POC cluster
+  hosts: wazuh_cluster
+  become: true
+  gather_facts: false
+  tags:
+    - destroy
+  vars:
+    wazuh_services:
+      - wazuh-agent
+      - wazuh-dashboard
+      - wazuh-manager
+      - wazuh-indexer
+      - filebeat
+      - haproxy
+      - keepalived
+    wazuh_packages:
+      - wazuh-agent
+      - wazuh-dashboard
+      - wazuh-indexer
+      - wazuh-manager
+      - filebeat
+      - haproxy
+      - keepalived
+  tasks:
+    - name: Show destroy target
+      ansible.builtin.debug:
+        msg: "DESTROYING Wazuh POC on {{ inventory_hostname }} ({{ ansible_host }})"
+
+    - name: Stop and disable all Wazuh services
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop: "{{ wazuh_services }}"
+      failed_when: false
+      ignore_errors: true
+
+    - name: Kill remaining wazuh processes
+      command: "pkill -9 -f '{{ item }}'"
+      loop:
+        - wazuh-agent
+        - wazuh-dashboard
+        - wazuh-manager
+        - wazuh-indexer
+        - filebeat
+        - haproxy
+        - keepalived
+      failed_when: false
+      changed_when: false
+      ignore_errors: true
+
+    - name: Remove Wazuh data disk mount from fstab
+      ansible.builtin.mount:
+        path: "{{ wazuh_indexer_data_mount }}"
+        state: absent
+      failed_when: false
+      when: inventory_hostname in groups['managers']
+
+    - name: Lazy unmount Wazuh data disk if still busy
+      ansible.builtin.command: "umount -l {{ wazuh_indexer_data_mount }}"
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in groups['managers']
+
+    - name: Wipe indexer data disk so the next deploy formats it fresh
+      ansible.builtin.command: "wipefs -a {{ wazuh_data_disk }}"
+      when:
+        - wazuh_manage_data_disk | bool
+        - inventory_hostname in groups['indexers']
+
+    - name: Remove Wazuh APT packages
+      ansible.builtin.apt:
+        name: "{{ wazuh_packages }}"
+        state: absent
+        purge: true
+        autoremove: true
+        allow_change_held_packages: true
+      register: wazuh_package_remove
+      failed_when: false
+
+    - name: Force purge residual package database entries
+      ansible.builtin.shell: |
+        for package in {{ wazuh_packages | join(' ') }}; do
+          if dpkg-query -W "$package" >/dev/null 2>&1; then
+            rm -f "/var/lib/dpkg/info/${package}."*
+            dpkg --force-all --purge "$package" >/dev/null 2>&1 || true
+          fi
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+
+    - name: Remove Wazuh APT repository and keyring
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/sources.list.d/wazuh.list
+        - /usr/share/keyrings/wazuh.gpg
+      failed_when: false
+
+    - name: Remove all Wazuh data, config, and log directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/ossec
+        - /etc/wazuh-indexer
+        - /etc/wazuh-dashboard
+        - /etc/filebeat
+        - /var/lib/wazuh-indexer
+        - /var/lib/filebeat
+        - /usr/share/wazuh-indexer
+        - /usr/share/wazuh-dashboard
+        - /usr/share/filebeat
+        - /etc/haproxy
+        - /etc/keepalived
+        - /usr/local/sbin/check-wazuh-vip-services.sh
+        - /usr/local/sbin/wazuh-keepalived-routes.sh
+        - /etc/systemd/system/wazuh-keepalived-routes.service
+        - /var/log/wazuh-indexer
+        - /var/log/wazuh-dashboard
+        - /var/log/filebeat
+        - /var/ossec/logs
+        - /var/log/wazuh-install.log
+      failed_when: false
+
+    - name: Remove Wazuh workdir
+      ansible.builtin.file:
+        path: "/root/wazuh-cluster"
+        state: absent
+      failed_when: false
+
+    - name: Remove Wazuh system users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        state: absent
+        remove: true
+      loop:
+        - wazuh
+        - wazuh-indexer
+        - wazuh-dashboard
+        - filebeat
+      failed_when: false
+
+    - name: Remove Wazuh system groups
+      ansible.builtin.group:
+        name: "{{ item }}"
+        state: absent
+      loop:
+        - wazuh
+        - wazuh-indexer
+        - wazuh-dashboard
+        - filebeat
+      failed_when: false
+
+    - name: Clean Wazuh APT cache
+      ansible.builtin.apt:
+        autoclean: true
+      failed_when: false
+
+    - name: Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+      failed_when: false
+
+    - name: Clean /etc/hosts Wazuh entries
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} WAZUH CLUSTER HOSTS"
+        state: absent
+      failed_when: false
+
+    - name: Remove sysctl Wazuh config
+      ansible.builtin.file:
+        path: /etc/sysctl.d/99-wazuh-cluster.conf
+        state: absent
+      failed_when: false
+
+    - name: Apply sysctl defaults
+      command: sysctl --system
+      changed_when: false
+      failed_when: false
+
+    - name: Reset SSH host key cache from inventory
+      command: "ssh-keygen -R {{ ansible_host }}"
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost

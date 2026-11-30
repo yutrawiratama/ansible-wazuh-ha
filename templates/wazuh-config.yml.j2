@@ -1,0 +1,19 @@
+nodes:
+  indexer:
+{% for host in groups['indexers'] | sort %}
+    - name: {{ hostvars[host].indexer_name }}
+      ip: "{{ hostvars[host].ansible_host }}"
+{% endfor %}
+
+  server:
+{% for host in groups['managers'] | sort %}
+    - name: {{ hostvars[host].manager_name }}
+      ip: "{{ hostvars[host].ansible_host }}"
+      node_type: {{ hostvars[host].manager_node_type }}
+{% endfor %}
+
+  dashboard:
+{% for host in groups['managers'] | sort %}
+    - name: {{ hostvars[host].dashboard_name }}
+      ip: "{{ hostvars[host].ansible_host }}"
+{% endfor %}

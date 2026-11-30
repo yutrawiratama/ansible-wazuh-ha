@@ -1,0 +1,47 @@
+global_defs {
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_wazuh_services {
+    script "/usr/local/sbin/check-wazuh-vip-services.sh"
+    interval 2
+    fall 2
+    rise 2
+{% if not (wazuh_keepalived_peer_guard | bool) %}
+    weight -200
+{% endif %}
+}
+
+vrrp_script chk_wazuh_master {
+    script "/usr/local/sbin/check-wazuh-master.sh"
+    interval 2
+    fall 2
+    rise 2
+    weight {{ wazuh_keepalived_master_weight }}
+}
+
+vrrp_instance WAZUH_VIP {
+    state {{ keepalived_state | default('BACKUP') }}
+    interface {{ wazuh_keepalived_interface | default(wazuh_vip_interface) }}
+    virtual_router_id {{ wazuh_keepalived_virtual_router_id }}
+    priority {{ keepalived_priority | default(100) }}
+    advert_int 1
+    authentication {
+        auth_type PASS
+        auth_pass {{ wazuh_keepalived_auth_pass }}
+    }
+    unicast_src_ip {{ keepalived_unicast_ip | default(ansible_host) }}
+    unicast_peer {
+{% for host in groups['loadbalancers'] | sort if host != inventory_hostname %}
+        {{ hostvars[host].keepalived_unicast_ip | default(hostvars[host].ansible_host) }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ wazuh_vip }}/{{ wazuh_vip_cidr }} dev {{ wazuh_vip_interface }}
+    }
+    track_script {
+        chk_wazuh_services
+        chk_wazuh_master
+    }
+}

@@ -1,0 +1,837 @@
+---
+- name: Prepare local artifact directory
+  hosts: localhost
+  gather_facts: false
+  tags:
+    - always
+  tasks:
+    - name: Create local artifact directory
+      ansible.builtin.file:
+        path: "{{ wazuh_local_artifacts_dir }}"
+        state: directory
+        mode: "0700"
+
+- name: Preflight Wazuh platform compatibility
+  hosts: wazuh_cluster
+  gather_facts: true
+  tags:
+    - always
+    - preflight
+  tasks:
+    - name: Set detected OS label
+      ansible.builtin.set_fact:
+        wazuh_os_label: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Check Wazuh server OS compatibility
+      ansible.builtin.assert:
+        that:
+          - wazuh_os_label in wazuh_supported_server_os or (wazuh_allow_unsupported_server_os | bool)
+        fail_msg: "Unsupported Wazuh server OS {{ wazuh_os_label }} on {{ inventory_hostname }}. Validated server OS values: {{ wazuh_supported_server_os | join(', ') }}. Set wazuh_allow_unsupported_server_os=true only for lab validation."
+        success_msg: "Wazuh server OS {{ wazuh_os_label }} is in the validated list."
+      when: inventory_hostname in groups['wazuh_servers']
+
+    - name: Warn about unvalidated Wazuh agent OS
+      ansible.builtin.debug:
+        msg: "WARNING: Wazuh agent OS {{ wazuh_os_label }} on {{ inventory_hostname }} is not in the validated list ({{ wazuh_supported_agent_os | join(', ') }}). Agent install can still be tested; set wazuh_fail_on_unsupported_agent_os=true to fail instead."
+      when:
+        - inventory_hostname in groups['wazuh_agents']
+        - wazuh_os_label not in wazuh_supported_agent_os
+        - not (wazuh_fail_on_unsupported_agent_os | bool)
+
+    - name: Check Wazuh agent OS compatibility in strict mode
+      ansible.builtin.assert:
+        that:
+          - wazuh_os_label in wazuh_supported_agent_os
+        fail_msg: "Unsupported Wazuh agent OS {{ wazuh_os_label }} on {{ inventory_hostname }}. Validated agent OS values: {{ wazuh_supported_agent_os | join(', ') }}. Set wazuh_fail_on_unsupported_agent_os=false for lab validation."
+        success_msg: "Wazuh agent OS {{ wazuh_os_label }} is in the validated list."
+      when:
+        - inventory_hostname in groups['wazuh_agents']
+        - wazuh_fail_on_unsupported_agent_os | bool
+
+    - name: Read installed Wazuh package versions
+      ansible.builtin.shell: >-
+        dpkg-query -W -f='${db:Status-Abbrev}|${Package}|${Version}\n'
+        wazuh-manager wazuh-indexer wazuh-dashboard wazuh-agent 2>/dev/null
+        | awk -F'|' '$1 ~ /^ii/ {print $2 " " $3}'
+      register: wazuh_installed_packages
+      changed_when: false
+
+    - name: Refuse in-place Wazuh version change
+      ansible.builtin.assert:
+        that:
+          - >-
+            wazuh_installed_packages.stdout_lines | map('split', ' ') | map('last')
+            | map('regex_replace', '-[^-]*$', '') | reject('equalto', wazuh_version) | list | length == 0
+        fail_msg: "Terpasang di {{ inventory_hostname }}: {{ wazuh_installed_packages.stdout_lines | join(', ') }}; diminta {{ wazuh_version }}. Playbook tidak melakukan upgrade/downgrade di tempat; jalankan destroy.yml lalu deploy ulang."
+        quiet: true
+
+- name: Prepare all Wazuh nodes
+  hosts: wazuh_cluster
+  become: true
+  gather_facts: true
+  tags:
+    - common
+  tasks:
+    - name: Set hostname from inventory
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Install common dependencies
+      ansible.builtin.apt:
+        name: "{{ wazuh_common_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Populate /etc/hosts for cluster nodes
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} WAZUH CLUSTER HOSTS"
+        block: |
+          {% for host in groups['wazuh_cluster'] | unique | sort %}
+          {{ hostvars[host].ansible_host }} {{ ([host] + (['manager_name', 'indexer_name', 'dashboard_name', 'agent_alias'] | map('extract', hostvars[host]) | select('defined') | list)) | join(' ') }}
+          {% endfor %}
+          {{ wazuh_vip }} wazuh-vip
+
+    - name: Configure sysctl for Wazuh and VIP bind
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-wazuh-cluster.conf
+        mode: "0644"
+        content: |
+          vm.max_map_count=262144
+          fs.file-max=65536
+          net.ipv4.ip_nonlocal_bind=1
+
+    - name: Apply sysctl settings
+      command: sysctl --system
+      changed_when: false
+
+    - name: Enable NTP if systemd-timesyncd is available
+      command: timedatectl set-ntp true
+      changed_when: false
+      failed_when: false
+
+    - name: Create Wazuh working directory
+      ansible.builtin.file:
+        path: "{{ wazuh_workdir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Check data disk filesystem
+      command: "blkid -s TYPE -o value {{ wazuh_data_disk }}"
+      register: wazuh_data_disk_fs
+      changed_when: false
+      failed_when: false
+      when:
+        - wazuh_manage_data_disk | bool
+        - inventory_hostname in groups['indexers']
+
+    - name: Format data disk when empty
+      command: "mkfs.ext4 -F -L {{ wazuh_data_label }} {{ wazuh_data_disk }}"
+      when:
+        - wazuh_manage_data_disk | bool
+        - inventory_hostname in groups['indexers']
+        - wazuh_data_disk_fs.rc is defined
+        - wazuh_data_disk_fs.rc != 0
+
+- name: Generate Wazuh certificates and passwords
+  hosts: managers
+  become: true
+  gather_facts: false
+  run_once: true
+  tags:
+    - generate
+  tasks:
+    - name: Validate Wazuh installer source
+      ansible.builtin.assert:
+        that:
+          - wazuh_installer_source in ['build', 'url', 'file']
+          - wazuh_installer_source != 'file' or (wazuh_installer_file | length > 0)
+        fail_msg: "wazuh_installer_source harus build, url, atau file (file memerlukan wazuh_installer_file)."
+
+    - name: Install git for building Wazuh installer
+      ansible.builtin.apt:
+        name: git
+        state: present
+      when: wazuh_installer_source == 'build'
+
+    - name: Fetch wazuh-installation-assistant at release tag
+      ansible.builtin.git:
+        repo: "{{ wazuh_installer_repo }}"
+        dest: "{{ wazuh_workdir }}/wazuh-installation-assistant-{{ wazuh_version }}"
+        version: "v{{ wazuh_version }}"
+        depth: 1
+      when: wazuh_installer_source == 'build'
+
+    - name: Build Wazuh installer from release tag
+      command: bash builder.sh -i
+      args:
+        chdir: "{{ wazuh_workdir }}/wazuh-installation-assistant-{{ wazuh_version }}"
+        creates: "{{ wazuh_workdir }}/wazuh-installation-assistant-{{ wazuh_version }}/wazuh-install.sh"
+      when: wazuh_installer_source == 'build'
+
+    - name: Use built Wazuh installer
+      ansible.builtin.copy:
+        src: "{{ wazuh_workdir }}/wazuh-installation-assistant-{{ wazuh_version }}/wazuh-install.sh"
+        dest: "{{ wazuh_workdir }}/wazuh-install.sh"
+        remote_src: true
+        mode: "0755"
+      when: wazuh_installer_source == 'build'
+
+    - name: Download Wazuh installer on first manager
+      ansible.builtin.get_url:
+        url: "{{ wazuh_installer_url }}"
+        dest: "{{ wazuh_workdir }}/wazuh-install.sh"
+        mode: "0755"
+        force: true
+      when: wazuh_installer_source == 'url'
+
+    - name: Copy archived Wazuh installer to first manager
+      ansible.builtin.copy:
+        src: "{{ wazuh_installer_file }}"
+        dest: "{{ wazuh_workdir }}/wazuh-install.sh"
+        mode: "0755"
+      when: wazuh_installer_source == 'file'
+
+    - name: Read Wazuh installer version
+      command: "grep -oP '^readonly wazuh_version=\"\\K[^\"]+' {{ wazuh_workdir }}/wazuh-install.sh"
+      register: wazuh_installer_version
+      changed_when: false
+
+    - name: Ensure Wazuh installer matches pinned version
+      ansible.builtin.assert:
+        that:
+          - wazuh_installer_version.stdout == wazuh_version
+        fail_msg: "Installer dari sumber '{{ wazuh_installer_source }}' berversi {{ wazuh_installer_version.stdout }}, sedangkan wazuh_version {{ wazuh_version }}. Gunakan wazuh_installer_source=build atau installer arsip versi yang sama."
+        success_msg: "Wazuh installer version {{ wazuh_version }}"
+
+    - name: Render Wazuh installation config on first manager
+      ansible.builtin.template:
+        src: wazuh-config.yml.j2
+        dest: "{{ wazuh_workdir }}/config.yml"
+        mode: "0600"
+
+    - name: Generate Wazuh installation files
+      command: "bash {{ wazuh_workdir }}/wazuh-install.sh --generate-config-files"
+      args:
+        chdir: "{{ wazuh_workdir }}"
+        creates: "{{ wazuh_workdir }}/wazuh-install-files.tar"
+
+    - name: Fetch Wazuh installer to local artifacts
+      ansible.builtin.fetch:
+        src: "{{ wazuh_workdir }}/wazuh-install.sh"
+        dest: "{{ wazuh_local_artifacts_dir }}/wazuh-install.sh"
+        flat: true
+
+    - name: Fetch Wazuh generated files to local artifacts
+      ansible.builtin.fetch:
+        src: "{{ wazuh_workdir }}/wazuh-install-files.tar"
+        dest: "{{ wazuh_local_artifacts_dir }}/wazuh-install-files.tar"
+        flat: true
+
+- name: Distribute Wazuh installation files
+  hosts: wazuh_servers
+  become: true
+  gather_facts: false
+  tags:
+    - distribute
+  tasks:
+    - name: Ensure Wazuh working directory exists
+      ansible.builtin.file:
+        path: "{{ wazuh_workdir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy Wazuh installer to nodes
+      ansible.builtin.copy:
+        src: "{{ wazuh_local_artifacts_dir }}/wazuh-install.sh"
+        dest: "{{ wazuh_workdir }}/wazuh-install.sh"
+        mode: "0755"
+
+    - name: Copy generated Wazuh files to nodes
+      ansible.builtin.copy:
+        src: "{{ wazuh_local_artifacts_dir }}/wazuh-install-files.tar"
+        dest: "{{ wazuh_workdir }}/wazuh-install-files.tar"
+        mode: "0600"
+
+- name: Install Wazuh indexer cluster
+  hosts: indexers
+  become: true
+  gather_facts: false
+  tags:
+    - indexer
+  tasks:
+    - name: Check whether Wazuh indexer is installed
+      ansible.builtin.stat:
+        path: /etc/wazuh-indexer/opensearch.yml
+      register: wazuh_indexer_config
+
+    - name: Check if indexer data mount is active before installation
+      command: "mountpoint -q {{ wazuh_indexer_data_mount }}"
+      register: wazuh_indexer_mount_preinstall
+      changed_when: false
+      failed_when: false
+      when:
+        - wazuh_manage_data_disk | bool
+        - not wazuh_indexer_config.stat.exists
+
+    - name: Unmount indexer data mount before fresh installation
+      command: "umount {{ wazuh_indexer_data_mount }}"
+      when:
+        - wazuh_manage_data_disk | bool
+        - not wazuh_indexer_config.stat.exists
+        - wazuh_indexer_mount_preinstall.rc | default(1) == 0
+
+    - name: Remove empty indexer data mount directory before fresh installation
+      command: "rmdir {{ wazuh_indexer_data_mount }}"
+      register: wazuh_indexer_rmdir
+      changed_when: wazuh_indexer_rmdir.rc == 0
+      failed_when: false
+      when: not wazuh_indexer_config.stat.exists
+
+    - name: Install Wazuh indexer
+      command: "bash {{ wazuh_workdir }}/wazuh-install.sh --wazuh-indexer {{ indexer_name }}"
+      args:
+        chdir: "{{ wazuh_workdir }}"
+        creates: /etc/wazuh-indexer/opensearch.yml
+
+    - name: Check if indexer data disk is mounted permanently
+      command: "mountpoint -q {{ wazuh_indexer_data_mount }}"
+      register: wazuh_indexer_data_mounted
+      changed_when: false
+      failed_when: false
+      when: wazuh_manage_data_disk | bool
+
+    - name: Move indexer data to data disk
+      when:
+        - wazuh_manage_data_disk | bool
+        - wazuh_indexer_data_mounted.rc | default(1) != 0
+      block:
+        - name: Stop Wazuh indexer before moving data
+          ansible.builtin.service:
+            name: wazuh-indexer
+            state: stopped
+
+        - name: Create temporary indexer mount directory
+          ansible.builtin.file:
+            path: "{{ wazuh_temp_mount_indexer }}"
+            state: directory
+            mode: "0755"
+
+        - name: Check temporary indexer mount
+          command: "mountpoint -q {{ wazuh_temp_mount_indexer }}"
+          register: wazuh_indexer_temp_mounted
+          changed_when: false
+          failed_when: false
+
+        - name: Mount data disk temporarily for indexer copy
+          command: "mount {{ wazuh_data_disk }} {{ wazuh_temp_mount_indexer }}"
+          when: wazuh_indexer_temp_mounted.rc != 0
+
+        - name: Copy indexer data to data disk once
+          shell: |
+            set -e
+            if [ ! -f "{{ wazuh_temp_mount_indexer }}/.wazuh-indexer-data-copied" ]; then
+              cp -a {{ wazuh_indexer_data_mount }}/. {{ wazuh_temp_mount_indexer }}/
+              touch {{ wazuh_temp_mount_indexer }}/.wazuh-indexer-data-copied
+            fi
+          args:
+            executable: /bin/bash
+
+        - name: Get data disk UUID for indexer
+          command: "blkid -s UUID -o value {{ wazuh_data_disk }}"
+          register: wazuh_indexer_disk_uuid
+          changed_when: false
+
+        - name: Persist indexer data mount
+          ansible.builtin.lineinfile:
+            path: /etc/fstab
+            regexp: "\\s{{ wazuh_indexer_data_mount }}\\s"
+            line: "UUID={{ wazuh_indexer_disk_uuid.stdout }} {{ wazuh_indexer_data_mount }} ext4 defaults,nofail 0 2"
+            state: present
+
+        - name: Unmount temporary indexer mount
+          command: "umount {{ wazuh_temp_mount_indexer }}"
+
+        - name: Mount indexer data disk permanently
+          command: "mount {{ wazuh_indexer_data_mount }}"
+
+        - name: Ensure indexer data ownership
+          ansible.builtin.file:
+            path: "{{ wazuh_indexer_data_mount }}"
+            owner: wazuh-indexer
+            group: wazuh-indexer
+            recurse: true
+
+        - name: Start Wazuh indexer after data move
+          ansible.builtin.service:
+            name: wazuh-indexer
+            state: started
+            enabled: true
+
+    - name: Ensure Wazuh indexer is enabled and running
+      ansible.builtin.service:
+        name: wazuh-indexer
+        state: started
+        enabled: true
+
+- name: Initialize Wazuh indexer cluster
+  hosts: indexers
+  become: true
+  gather_facts: false
+  run_once: true
+  tags:
+    - indexer
+    - start-cluster
+  tasks:
+    - name: Check whether indexer cluster is already formed
+      shell: |
+        set -euo pipefail
+        ADMIN_PASS=$(tar -xOf {{ wazuh_workdir }}/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt | awk -F"'" "/indexer_username: 'admin'/{getline; print \$2}")
+        curl -sk -u admin:"${ADMIN_PASS}" https://{{ ansible_host }}:{{ wazuh_indexer_api_port }}/_cluster/health | grep -q '"number_of_nodes":3'
+      args:
+        executable: /bin/bash
+      register: wazuh_indexer_cluster_formed
+      changed_when: false
+      failed_when: false
+
+    - name: Start indexer cluster security configuration once
+      command: "bash {{ wazuh_workdir }}/wazuh-install.sh --start-cluster"
+      args:
+        chdir: "{{ wazuh_workdir }}"
+      register: wazuh_start_cluster
+      when: wazuh_indexer_cluster_formed.rc != 0
+
+    - name: Mark indexer cluster start completed
+      ansible.builtin.file:
+        path: "{{ wazuh_workdir }}/.indexer-cluster-started"
+        state: touch
+        mode: "0600"
+      when: wazuh_start_cluster is changed
+
+- name: Install Wazuh managers and Filebeat
+  hosts: managers
+  serial: 1
+  become: true
+  gather_facts: false
+  tags:
+    - manager
+  tasks:
+    - name: Check whether Wazuh manager is installed
+      ansible.builtin.stat:
+        path: /var/ossec/bin/wazuh-control
+      register: wazuh_manager_binary
+
+    - name: Install Wazuh manager and Filebeat
+      command: "bash {{ wazuh_workdir }}/wazuh-install.sh --wazuh-server {{ manager_name }}"
+      args:
+        chdir: "{{ wazuh_workdir }}"
+        creates: /var/ossec/bin/wazuh-control
+
+    - name: Bind Wazuh manager agent events to node IP
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: '(?s)(<remote>.*?<connection>secure</connection>.*?<port>{{ wazuh_agent_events_port }}</port>.*?<protocol>tcp</protocol>)(\s*<local_ip>[^<]+</local_ip>)?'
+        replace: '\1\n    <local_ip>{{ ansible_host }}</local_ip>'
+      notify: Restart wazuh-manager
+
+    - name: Bind Wazuh API to node IP
+      ansible.builtin.lineinfile:
+        path: /var/ossec/api/configuration/api.yaml
+        regexp: '^(#\s*)?host:'
+        line: "host: ['{{ ansible_host }}']"
+      notify: Restart wazuh-manager
+
+    - name: Ensure Wazuh manager is enabled and running
+      ansible.builtin.service:
+        name: wazuh-manager
+        state: started
+        enabled: true
+
+    - name: Ensure Filebeat is enabled and running
+      ansible.builtin.service:
+        name: filebeat
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart wazuh-manager
+      ansible.builtin.service:
+        name: wazuh-manager
+        state: restarted
+
+- name: Install Wazuh dashboards
+  hosts: managers
+  serial: 1
+  become: true
+  gather_facts: false
+  tags:
+    - dashboard
+  tasks:
+    - name: Install Wazuh dashboard
+      command: "bash {{ wazuh_workdir }}/wazuh-install.sh --wazuh-dashboard {{ dashboard_name }}"
+      args:
+        chdir: "{{ wazuh_workdir }}"
+        creates: /etc/wazuh-dashboard/opensearch_dashboards.yml
+
+    - name: Bind Wazuh dashboard to internal backend port
+      ansible.builtin.lineinfile:
+        path: /etc/wazuh-dashboard/opensearch_dashboards.yml
+        regexp: '^\s*#?\s*server\.port:'
+        line: "server.port: {{ wazuh_dashboard_backend_port }}"
+      notify: Restart wazuh-dashboard
+
+    # Plugin Wazuh membutuhkan API master (UUID hanya ada di master). Frontend VIP:wazuh_master_api_port di HAProxy
+    # hanya meneruskan ke node yang membuka port cluster 1516, yaitu master saat ini, termasuk setelah promosi.
+    - name: Point Wazuh plugin to master API through VIP
+      ansible.builtin.replace:
+        path: /usr/share/wazuh-dashboard/data/wazuh/config/wazuh.yml
+        regexp: "{{ item.regexp }}"
+        replace: "{{ item.replace }}"
+      loop:
+        - regexp: '^(\s*url:\s*)https://\S+\s*$'
+          replace: '\g<1>https://{{ wazuh_vip }}'
+        - regexp: '^(\s*port:\s*)\d+\s*$'
+          replace: '\g<1>{{ wazuh_master_api_port }}'
+      notify: Restart wazuh-dashboard
+
+    - name: Ensure Wazuh dashboard is enabled and running
+      ansible.builtin.service:
+        name: wazuh-dashboard
+        state: started
+        enabled: true
+
+    - name: Hold Wazuh server packages at installed version
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - wazuh-indexer
+        - wazuh-manager
+        - wazuh-dashboard
+
+  handlers:
+    - name: Restart wazuh-dashboard
+      ansible.builtin.service:
+        name: wazuh-dashboard
+        state: restarted
+
+- name: Configure HAProxy and Keepalived VIP
+  hosts: loadbalancers
+  become: true
+  gather_facts: false
+  tags:
+    - lb
+    - haproxy
+    - keepalived
+  tasks:
+    - name: Install load balancer packages
+      ansible.builtin.apt:
+        name: "{{ wazuh_lb_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Render HAProxy config
+      ansible.builtin.template:
+        src: haproxy.cfg.j2
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+      notify: Restart haproxy
+
+    - name: Validate HAProxy config
+      command: haproxy -c -f /etc/haproxy/haproxy.cfg
+      changed_when: false
+
+    - name: Install Keepalived service health check
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/check-wazuh-vip-services.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          set -e
+
+          check_tcp() {
+            timeout 1 bash -c "</dev/tcp/$1/$2" >/dev/null 2>&1
+          }
+
+          systemctl is-active --quiet wazuh-manager || exit 1
+          systemctl is-active --quiet haproxy || exit 1
+
+          {% if wazuh_keepalived_peer_guard | bool %}
+          {% for host in groups['loadbalancers'] | sort if host != inventory_hostname %}
+          {% if (hostvars[host].keepalived_priority | int) > (keepalived_priority | int) %}
+          if check_tcp {{ hostvars[host].ansible_host }} {{ wazuh_haproxy_stats_port }} && \
+             check_tcp {{ hostvars[host].ansible_host }} {{ wazuh_agent_events_port }} && \
+             check_tcp {{ hostvars[host].ansible_host }} {{ wazuh_manager_api_port }}; then
+            exit 1
+          fi
+          {% endif %}
+          {% endfor %}
+          {% endif %}
+
+          exit 0
+
+    # VIP mengikuti master yang sah: node yang membuka port cluster dan dihubungi worker. Master lama yang menyala
+    # setelah promosi membuka port yang sama tetapi tidak dihubungi worker, sehingga tidak mendapat bonus prioritas.
+    - name: Install Keepalived master check
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/check-wazuh-master.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          ss -Htn state established '( sport = :{{ wazuh_cluster_port }} )' | grep -q .
+
+    - name: Install Keepalived peer route script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/wazuh-keepalived-routes.sh
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          set -e
+          {% for host in groups['loadbalancers'] | sort if host != inventory_hostname %}
+          ip route replace {{ hostvars[host].keepalived_unicast_ip | default(hostvars[host].ansible_host) }}/32 dev {{ wazuh_keepalived_interface | default(wazuh_vip_interface) }} src {{ keepalived_unicast_ip | default(ansible_host) }}
+          {% endfor %}
+
+    - name: Install Keepalived peer route service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/wazuh-keepalived-routes.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Wazuh Keepalived peer host routes
+          Before=keepalived.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/wazuh-keepalived-routes.sh
+          RemainAfterExit=yes
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable Keepalived peer route service
+      ansible.builtin.systemd:
+        name: wazuh-keepalived-routes.service
+        enabled: true
+        daemon_reload: true
+
+    - name: Apply Keepalived peer routes
+      command: /usr/local/sbin/wazuh-keepalived-routes.sh
+      changed_when: false
+
+    - name: Render Keepalived config
+      ansible.builtin.template:
+        src: keepalived.conf.j2
+        dest: /etc/keepalived/keepalived.conf
+        mode: "0644"
+      notify: Restart keepalived
+
+    - name: Ensure HAProxy is enabled and running
+      ansible.builtin.service:
+        name: haproxy
+        state: started
+        enabled: true
+
+    - name: Ensure Keepalived is enabled and running
+      ansible.builtin.service:
+        name: keepalived
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart haproxy
+      ansible.builtin.service:
+        name: haproxy
+        state: restarted
+
+    - name: Restart keepalived
+      ansible.builtin.service:
+        name: keepalived
+        state: restarted
+
+- name: Install Wazuh agents on POC agent nodes
+  hosts: wazuh_agents
+  become: true
+  gather_facts: false
+  tags:
+    - agent
+  tasks:
+    - name: Install agent repository dependencies
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - apt-transport-https
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install Wazuh APT keyring
+      shell: |
+        set -e
+        curl -s {{ wazuh_apt_key_url }} | gpg --dearmor -o {{ wazuh_apt_keyring }}
+      args:
+        executable: /bin/bash
+        creates: "{{ wazuh_apt_keyring }}"
+
+    - name: Ensure Wazuh APT keyring is readable
+      ansible.builtin.file:
+        path: "{{ wazuh_apt_keyring }}"
+        mode: "0644"
+
+    - name: Configure Wazuh APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/wazuh.list
+        mode: "0644"
+        content: "{{ wazuh_apt_repo }}\n"
+      register: wazuh_agent_repo
+
+    - name: Install Wazuh agent with VIP enrollment
+      ansible.builtin.apt:
+        name: "wazuh-agent={{ wazuh_agent_package_version }}"
+        state: present
+        update_cache: true
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        WAZUH_MANAGER: "{{ wazuh_vip }}"
+        WAZUH_REGISTRATION_SERVER: "{{ wazuh_vip }}"
+        WAZUH_MANAGER_PORT: "{{ wazuh_agent_events_port }}"
+        WAZUH_REGISTRATION_PORT: "{{ wazuh_agent_enrollment_port }}"
+        WAZUH_AGENT_NAME: "{{ agent_name | default(inventory_hostname) }}"
+
+    - name: Hold Wazuh agent package
+      ansible.builtin.dpkg_selections:
+        name: wazuh-agent
+        selection: hold
+
+    - name: Ensure agent manager address uses current VIP
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: "(<address>)[^<]+(</address>)"
+        replace: "\\g<1>{{ wazuh_vip }}\\g<2>"
+      notify: Restart wazuh-agent
+
+    - name: Ensure agent enrollment address uses current VIP
+      ansible.builtin.replace:
+        path: /var/ossec/etc/ossec.conf
+        regexp: "(<manager_address>)[^<]+(</manager_address>)"
+        replace: "\\g<1>{{ wazuh_vip }}\\g<2>"
+      notify: Restart wazuh-agent
+
+    - name: Ensure Wazuh agent is enabled and running
+      ansible.builtin.service:
+        name: wazuh-agent
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart wazuh-agent
+      ansible.builtin.service:
+        name: wazuh-agent
+        state: restarted
+
+- name: Set Wazuh index replicas for POC HA
+  hosts: indexers
+  become: true
+  gather_facts: false
+  run_once: true
+  tags:
+    - replicas
+    - indexer
+  tasks:
+    - name: Set replica count on Wazuh internal indices
+      shell: |
+        set -euo pipefail
+        ADMIN_PASS=$(tar -xOf {{ wazuh_workdir }}/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt | awk -F"'" "/indexer_username: 'admin'/{getline; print \$2}")
+        for pattern in {{ wazuh_replica_patterns | join(' ') }}; do
+          curl -sk -u admin:"${ADMIN_PASS}" -X PUT "https://{{ ansible_host }}:{{ wazuh_indexer_api_port }}/${pattern}/_settings" -H 'Content-Type: application/json' -d '{"index":{"number_of_replicas":{{ wazuh_index_replica_count }}}}'
+          printf '\n'
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Wait for Wazuh index replicas to allocate
+      shell: |
+        set -euo pipefail
+        ADMIN_PASS=$(tar -xOf {{ wazuh_workdir }}/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt | awk -F"'" "/indexer_username: 'admin'/{getline; print \$2}")
+        curl -sk -u admin:"${ADMIN_PASS}" "https://{{ ansible_host }}:{{ wazuh_indexer_api_port }}/_cluster/health?wait_for_status=green&timeout=120s" | grep -q '"status"[[:space:]]*:[[:space:]]*"green"'
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+- name: Verify Wazuh POC deployment
+  hosts: managers
+  become: true
+  gather_facts: false
+  run_once: true
+  tags:
+    - verify
+  tasks:
+    - name: Show manager cluster status
+      command: /var/ossec/bin/cluster_control -l
+      register: wazuh_manager_cluster
+      changed_when: false
+      delegate_to: "{{ groups['managers'][0] }}"
+
+    - name: Wait for POC agents to become active
+      shell: |
+        set -e
+        OUTPUT=$(/var/ossec/bin/agent_control -lc)
+        printf '%s\n' "$OUTPUT"
+        for agent in {% for host in groups['wazuh_agents'] | sort %}{{ hostvars[host].agent_name | default(host) }} {% endfor %}; do
+          printf '%s\n' "$OUTPUT" | grep -q "Name: ${agent}, .*Active"
+        done
+      register: wazuh_active_agents
+      changed_when: false
+      retries: 18
+      delay: 10
+      until: wazuh_active_agents.rc == 0
+      delegate_to: "{{ groups['managers'][0] }}"
+
+    - name: Print manager and agent status
+      ansible.builtin.debug:
+        msg:
+          - "{{ wazuh_manager_cluster.stdout_lines }}"
+          - "{{ wazuh_active_agents.stdout_lines }}"
+
+- name: Verify indexer and VIP health
+  hosts: indexers
+  become: true
+  gather_facts: false
+  run_once: true
+  tags:
+    - verify
+  tasks:
+    - name: Check indexer cluster health
+      shell: |
+        set -euo pipefail
+        ADMIN_PASS=$(tar -xOf {{ wazuh_workdir }}/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt | awk -F"'" "/indexer_username: 'admin'/{getline; print \$2}")
+        curl -sk -u admin:"${ADMIN_PASS}" https://{{ ansible_host }}:{{ wazuh_indexer_api_port }}/_cluster/health?pretty
+        curl -sk -u admin:"${ADMIN_PASS}" 'https://{{ ansible_host }}:{{ wazuh_indexer_api_port }}/_cat/nodes?v'
+        curl -sk -u admin:"${ADMIN_PASS}" 'https://{{ ansible_host }}:{{ wazuh_indexer_api_port }}/_cat/indices/wazuh-*?h=index,rep,health&s=index'
+      args:
+        executable: /bin/bash
+      register: wazuh_indexer_health
+      changed_when: false
+
+    - name: Check VIP endpoints through HAProxy
+      shell: |
+        set -e
+        curl -skI --connect-timeout 5 https://{{ wazuh_vip }}/
+        curl -sk --connect-timeout 5 https://{{ wazuh_vip }}:{{ wazuh_manager_api_port }}/
+        printf '\n'
+        timeout 5 bash -c '</dev/tcp/{{ wazuh_vip }}/{{ wazuh_agent_events_port }}' && echo 'agent_events_port=ok'
+        timeout 5 bash -c '</dev/tcp/{{ wazuh_vip }}/{{ wazuh_agent_enrollment_port }}' && echo 'agent_enrollment_port=ok'
+        curl -s --connect-timeout 5 'http://{{ wazuh_vip }}:{{ wazuh_haproxy_stats_port }}/stats;csv' | grep -E 'manager-|dashboard-' | cut -d, -f1,2,18
+      args:
+        executable: /bin/bash
+      register: wazuh_vip_health
+      changed_when: false
+
+    - name: Print indexer and VIP status
+      ansible.builtin.debug:
+        msg:
+          - "{{ wazuh_indexer_health.stdout_lines }}"
+          - "{{ wazuh_vip_health.stdout_lines }}"

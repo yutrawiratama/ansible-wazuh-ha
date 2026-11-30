@@ -1,0 +1,27 @@
+---
+# Restart wazuh-manager. Bila restart melewati TimeoutStartSec (temuan M3), hentikan dulu, pastikan tidak ada
+# proses Wazuh yang tertinggal, lalu jalankan kembali.
+- name: Restart wazuh-manager
+  block:
+    - name: Restart wazuh-manager service
+      ansible.builtin.service:
+        name: wazuh-manager
+        state: restarted
+  rescue:
+    - name: Stop wazuh-manager after failed restart
+      ansible.builtin.service:
+        name: wazuh-manager
+        state: stopped
+
+    - name: Wait until no Wazuh process remains
+      ansible.builtin.shell: "! pgrep -f '/var/ossec/bin/|wazuh_apid'"
+      register: wazuh_leftover
+      changed_when: false
+      retries: 10
+      delay: 3
+      until: wazuh_leftover.rc == 0
+
+    - name: Start wazuh-manager
+      ansible.builtin.service:
+        name: wazuh-manager
+        state: started

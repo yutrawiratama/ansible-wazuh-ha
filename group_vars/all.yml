@@ -1,0 +1,74 @@
+---
+wazuh_version: "4.14.10"
+wazuh_agent_package_version: "{{ wazuh_version }}-1"
+# Sumber wazuh-install.sh; versi installer menentukan versi paket yang dipasang.
+#   build: bangun dari tag v<wazuh_version> wazuh-installation-assistant (versi apa pun yang memiliki tag rilis)
+#   url:   unduh wazuh_installer_url; URL seri resmi hanya berisi rilis terbaru seri tersebut
+#   file:  salin wazuh_installer_file dari control host (installer arsip)
+wazuh_installer_source: build
+wazuh_installer_repo: https://github.com/wazuh/wazuh-installation-assistant
+wazuh_installer_url: "https://packages.wazuh.com/{{ wazuh_version.split('.')[0:2] | join('.') }}/wazuh-install.sh"
+wazuh_installer_file: ""
+wazuh_workdir: /root/wazuh-cluster
+wazuh_local_artifacts_dir: "{{ playbook_dir }}/artifacts"
+
+# Bonus prioritas Keepalived untuk master yang sah (port cluster dihubungi worker), sehingga VIP mengikuti master:
+# tanpa promosi VIP kembali ke ubuntu-01, setelah promosi VIP tetap pada master baru. Prioritas + bonus <= 254.
+wazuh_keepalived_master_weight: 60
+
+wazuh_supported_server_os:
+  - Ubuntu 20.04
+  - Ubuntu 24.04
+wazuh_supported_agent_os:
+  - Ubuntu 20.04
+  - Ubuntu 24.04
+wazuh_allow_unsupported_server_os: false
+wazuh_fail_on_unsupported_agent_os: false
+
+wazuh_vip: 10.20.20.200
+wazuh_vip_cidr: 24
+wazuh_vip_interface: ens4
+wazuh_keepalived_interface: ens4
+wazuh_keepalived_virtual_router_id: 201
+wazuh_keepalived_auth_pass: WazuhVIP
+# true only when VRRP adverts are unreliable (old lab: ens3/ens4 on one segment).
+# It makes lower-priority nodes FAULT whenever a higher-priority peer's services answer,
+# so stopping keepalived alone on that peer leaves no VIP holder.
+wazuh_keepalived_peer_guard: false
+
+wazuh_agent_events_port: 1514
+wazuh_agent_enrollment_port: 1515
+wazuh_manager_api_port: 55000
+# Frontend VIP yang hanya meneruskan ke API master (health check ke port cluster 1516).
+wazuh_master_api_port: 55001
+wazuh_cluster_port: 1516
+wazuh_dashboard_port: 443
+wazuh_dashboard_backend_port: 8443
+wazuh_haproxy_stats_port: 8404
+wazuh_indexer_api_port: 9200
+
+wazuh_manage_data_disk: true
+wazuh_data_disk: /dev/vdb
+wazuh_indexer_data_mount: /var/lib/wazuh-indexer
+wazuh_temp_mount_indexer: /mnt/wazuh-indexer-data
+
+wazuh_index_replica_count: 1
+wazuh_replica_patterns:
+  - wazuh-states-*
+  - wazuh-monitoring-*
+  - wazuh-statistics-*
+
+wazuh_common_packages:
+  - curl
+  - tar
+  - gnupg
+  - apt-transport-https
+  - lsof
+
+wazuh_apt_key_url: https://packages.wazuh.com/key/GPG-KEY-WAZUH
+wazuh_apt_keyring: /usr/share/keyrings/wazuh.gpg
+wazuh_apt_repo: "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main"
+
+wazuh_lb_packages:
+  - haproxy
+  - keepalived

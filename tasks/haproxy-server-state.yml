@@ -1,0 +1,27 @@
+---
+# Ubah status runtime backend HAProxy (maint/ready) untuk manager di haproxy_hosts lewat admin socket.
+- name: Set HAProxy server state to {{ haproxy_state }}
+  ansible.builtin.shell: |
+    python3 - <<'PY'
+    import socket
+    cmds = [
+    {% for host in haproxy_hosts %}
+        "set server wazuh_manager_events/{{ hostvars[host].manager_name }} state {{ haproxy_state }}",
+        "set server wazuh_manager_api/{{ hostvars[host].manager_name }} state {{ haproxy_state }}",
+        "set server wazuh_master_api/{{ hostvars[host].manager_name }} state {{ haproxy_state }}",
+        "set server wazuh_dashboard_https/{{ hostvars[host].dashboard_name }} state {{ haproxy_state }}",
+    {% endfor %}
+    ]
+    for cmd in cmds:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect("/run/haproxy/admin.sock")
+        s.sendall((cmd + "\n").encode())
+        out = s.recv(4096).decode().strip()
+        s.close()
+        if out:
+            raise SystemExit(f"{cmd}: {out}")
+        print(cmd)
+    PY
+  args:
+    executable: /bin/bash
+  changed_when: false
